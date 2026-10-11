@@ -58,7 +58,9 @@ typedef enum {
     SP_PLAYER_KICKED, // Room's admin kicked player
     SP_CHANGE_TEAM, // Admin changed player's team
     SP_SWAP_TEAMS, // Swap teams of two players
-    SP_CHAT_MSG // Message to the room's chat
+    SP_CHAT_MSG, // Message to the room's chat
+    SP_MUTE_PLAYER, // Admin muted player in the chat
+    SP_UNMUTE_PLAYER, // Admin unmuted player in the chat
 } SPType; // Server packet type
 
 typedef enum {
@@ -77,7 +79,9 @@ typedef enum {
     CP_KICK_PLAYER, // Kick the player out of the room
     CP_CHANGE_TEAM, // Change player's team
     CP_SWAP_TEAMS, // Swap teams of two players
-    CP_CHAT_MSG // Send a message to the room's chat
+    CP_CHAT_MSG, // Send a message to the room's chat
+    CP_MUTE_PLAYER, // Admin muted player in the chat
+    CP_UNMUTE_PLAYER, // Admin unmuted player in the chat
 } CPType; // Client packet type
 
 typedef struct {

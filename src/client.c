@@ -1051,6 +1051,30 @@ int process_data(uint8_t packet_type, uint32_t packet_size, char *packet_data, T
         
         break;
         }
+    case SP_MUTE_PLAYER:
+    case SP_UNMUTE_PLAYER: {
+        /* SP_MUTE_PLAYER|SP_UNMUTE_PLAYER PACKET FORMAT
+        (uint32 player_id)
+        */
+
+        CHECK_SIZE( sizeof(uint32_t) );
+
+        uint32_t kicked_player = ntohl(*(uint32_t*)packet_data);
+        CHECK_FIELD(kicked_player > 0);
+
+        pthread_mutex_lock(&players_mtx);
+        int player_idx = get_player_idx(ctx.players, kicked_player);
+        if (player_idx < 0 || player_idx >= ctx.joined_players) {
+            pthread_mutex_unlock(&players_mtx);
+            return 1;
+        }
+        pthread_mutex_unlock(&players_mtx);
+        
+        log_message(&ctx.log, L_INFO, "player '%s' was %s by player '%s'\n",
+                    ctx.players[player_idx].name, (packet_type == SP_MUTE_PLAYER) ? "muted" : "unmuted", ctx.players[0].name);
+
+        break;
+        }
     default:
         log_message(&ctx.log, L_ERROR, "unknown package type SP#%d\n", packet_type);
         return 1;
@@ -1243,6 +1267,8 @@ typedef enum {
     CMD_COPY_ROOM_ID,
     CMD_CLOSE_ROOM,
     CMD_KICK_PLAYER,
+    CMD_MUTE_PLAYER,
+    CMD_UNMUTE_PLAYER,
     CMD_CHANGE_TEAM,
     CMD_SWAP_TEAMS
 } Command;
@@ -1254,19 +1280,21 @@ typedef struct {
 } CommandInfo;
 
 CommandInfo commands_list[] = {
-    [CMD_HELP]         = {"/help",       "/h",   "[CMD] - Show help message"},
-    [CMD_LOG_WARN]     = {"/logwarn",    "/lw",  "<MSG> - Write a warning message to the log"},
-    [CMD_LOG_INFO]     = {"/loginfo",    "/li",  "<MSG> - Write an info message to the log"},
-    [CMD_LOG_CLEAR]    = {"/logclear",   "/lc",  "- Clear the log"},
-    [CMD_EXIT]         = {"/exit",       "/e",   "- Exit from the game"},
-    [CMD_PLAYERS_LIST] = {"/players",    "/p",   "- Write a list of players connected to the room"},
-    [CMD_ROOM_INFO]    = {"/room",       "/r",   "- Write information about the room"},
-    [CMD_ROOM_ID]      = {"/roomid",     "/ri",  "- Print ID of the room"},
-    [CMD_COPY_ROOM_ID] = {"/copyroomid", "/cri", "- Copy ID of the room to the clipboard"},
-    [CMD_CLOSE_ROOM]   = {"/closeroom",  "/cr",  "- Close the room and disconnect all players"},
-    [CMD_KICK_PLAYER]  = {"/kick",       "/k",   "@<NAME> - Kick the player out of the room"},
-    [CMD_CHANGE_TEAM]  = {"/changeteam", "/ct",  "@<NAME> <TEAM> - Change player's team"},
-    [CMD_SWAP_TEAMS]   = {"/swapteams",  "/st",  "@<NAME1> @<NAME2> - Swap teams of two players"}
+    [CMD_HELP]          = {"/help",       "/h",   "[CMD] - Show help message"},
+    [CMD_LOG_WARN]      = {"/logwarn",    "/lw",  "<MSG> - Write a warning message to the log"},
+    [CMD_LOG_INFO]      = {"/loginfo",    "/li",  "<MSG> - Write an info message to the log"},
+    [CMD_LOG_CLEAR]     = {"/logclear",   "/lc",  "- Clear the log"},
+    [CMD_EXIT]          = {"/exit",       "/e",   "- Exit from the game"},
+    [CMD_PLAYERS_LIST]  = {"/players",    "/p",   "- Write a list of players connected to the room"},
+    [CMD_ROOM_INFO]     = {"/room",       "/r",   "- Write information about the room"},
+    [CMD_ROOM_ID]       = {"/roomid",     "/ri",  "- Print ID of the room"},
+    [CMD_COPY_ROOM_ID]  = {"/copyroomid", "/cri", "- Copy ID of the room to the clipboard"},
+    [CMD_CLOSE_ROOM]    = {"/closeroom",  "/cr",  "- Close the room and disconnect all players"},
+    [CMD_KICK_PLAYER]   = {"/kick",       "/k",   "@<NAME> - Kick the player out of the room"},
+    [CMD_MUTE_PLAYER]   = {"/mute",       "/m",   "@<NAME> - Prevent the player from sending messages in the chat"},
+    [CMD_UNMUTE_PLAYER] = {"/unmute",     "/u",   "@<NAME> - Allow the player to write messages in the chat"},
+    [CMD_CHANGE_TEAM]   = {"/changeteam", "/ct",  "@<NAME> <TEAM> - Change player's team"},
+    [CMD_SWAP_TEAMS]    = {"/swapteams",  "/st",  "@<NAME1> @<NAME2> - Swap teams of two players"}
 };
 const int commands_count = sizeof(commands_list)/sizeof(commands_list[0]);
 
@@ -1481,18 +1509,25 @@ int process_command(char *command) {
             send_packet(ctx.tcp_fd, CP_CLOSE_ROOM, NULL, 0, 0);
             break;
         case CMD_KICK_PLAYER:
+        case CMD_MUTE_PLAYER:
+        case CMD_UNMUTE_PLAYER:
             CHECK_ARGS(1);
             CHECK_ADMIN();
             
             GET_USERNAME(username, argv[1]);
             GET_PLAYER_ID(pid, username);
             
-            /* CP_KICK_PLAYER PACKET FORMAT
+            /* CP_KICK_PLAYER|CP_MUTE_PLAYER|CP_UNMUTE_PLAYER PACKET FORMAT
             (uint32 player_id)
             */
 
+            uint8_t packet_type;
+            if (cmd == CMD_KICK_PLAYER) packet_type = CP_KICK_PLAYER;
+            else if (cmd == CMD_MUTE_PLAYER) packet_type = CP_MUTE_PLAYER;
+            else packet_type = CP_UNMUTE_PLAYER;
+
             pid = htonl(pid);
-            send_packet(ctx.tcp_fd, CP_KICK_PLAYER, &pid, sizeof(pid), 0);
+            send_packet(ctx.tcp_fd, packet_type, &pid, sizeof(pid), 0);
             
             break;
         case CMD_CHANGE_TEAM:

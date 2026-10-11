@@ -94,6 +94,7 @@ typedef struct Player {
     bool joined, ready;
     StartBoids start_boids[MAX_BOIDS_COUNT*2];
     int start_boids_len;
+    bool muted;
     struct Player *approving_player;
     struct Room *room;
     struct {
@@ -1455,6 +1456,7 @@ void process_data(Player *p) {
         */
 
         CHECK_PACKET(packet_size == 4);
+
         Room *room = p->room;
         if (room->players[0] != p)
             break;
@@ -1567,6 +1569,9 @@ void process_data(Player *p) {
         uint16_t msg_len = ntohs(*(uint16_t*)packet_data);
         CHECK_PACKET(packet_size == (uint32_t)(2 + 1*msg_len));
 
+        if (p->muted)
+            break;
+        
         /* SP_CHAT_MSG PACKET FORMAT
         (uint32 sender_id) (uint16 msg_len) (uint8[msg_len] msg)
         */
@@ -1585,6 +1590,35 @@ void process_data(Player *p) {
         pthread_mutex_unlock(&room->players_mtx);
         
         free(buf);
+        break;
+        }
+    case CP_MUTE_PLAYER:
+    case CP_UNMUTE_PLAYER: {
+        /* CP_MUTE_PLAYER|CP_UNMUTE_PLAYER PACKET FORMAT
+        (uint32 player_id)
+        */
+
+        CHECK_PACKET(packet_size == 4);
+
+        Room *room = p->room;
+        if (room->players[0] != p)
+            break;
+
+        uint32_t player_id = ntohl(*(uint32_t*)packet_data);
+        int player_idx = get_player_idx(room->players, 0, player_id);
+
+        if (player_idx != -1) {
+            uint32_t nid = *(uint32_t*)packet_data; // BE
+
+            pthread_mutex_lock(&room->players_mtx);
+            for (int i = 0; i < room->joined_players; i++) {
+                send_packet(room->players[i]->tcp_fd, (package_type == CP_MUTE_PLAYER) ? SP_MUTE_PLAYER : SP_UNMUTE_PLAYER, &nid, sizeof(nid), 0);
+            }
+            pthread_mutex_unlock(&room->players_mtx);
+
+            room->players[player_idx]->muted = (package_type == CP_MUTE_PLAYER);
+        }
+
         break;
         }
     default:
