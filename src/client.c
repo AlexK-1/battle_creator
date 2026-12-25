@@ -2087,8 +2087,8 @@ Texture2D generate_boids_texture(Image image, Color clothes_tint) {
 
     // Combine clothes and boids images
     if (boids_img.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) ImageFormat(&boids_img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-    ImageDraw(&boids_img, clothes_img, (Rectangle){0, 0, clothes_img.width, clothes_img.height},
-              (Rectangle){0, 0, boids_img.width, boids_img.height}, WHITE);
+    ImageDrawImagePro(&boids_img, clothes_img, (Rectangle){0, 0, clothes_img.width, clothes_img.height},
+              (Rectangle){0, 0, boids_img.width, boids_img.height}, (Vector2){0.0f, 0.0f}, 0.0f, WHITE);
     UnloadImage(clothes_img);
 
     // Generate texture
