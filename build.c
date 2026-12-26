@@ -25,27 +25,35 @@
 
 // #define DEBUG
 // #define USE_WAYLAND_DISPLAY
-// #define RAYLIB_PATH "/path/to/raylib"
+// #define CUSTOM_RAYLIB_PATH "/path/to/raylib"
+// #define DISABLE_ANSI_CODES
 
-#ifdef RAYLIB_PATH
-    #define RAYLIB_INCLUDE "-I " RAYLIB_PATH PATH_SEP "src "
-    #define RAYLIB_LINK "-L " RAYLIB_PATH PATH_SEP "src "
+#define RAYLIB_DIR "raylib" PATH_SEP
+#define SRC_DIR "src" PATH_SEP
+#define BUILD_DIR ".build" PATH_SEP
+
+#ifdef CUSTOM_RAYLIB_PATH
+    #define RAYLIB_INCLUDE "-I " CUSTOM_RAYLIB_PATH PATH_SEP "src "
+    #define RAYLIB_LINK "-L " CUSTOM_RAYLIB_PATH PATH_SEP "src "
 #else
     #define RAYLIB_INCLUDE ""
     #define RAYLIB_LINK ""
 #endif
 
-#define CFLAGS_COMMON "-std=c99 -Wall -Iraylib "
+#define CFLAGS_COMMON "-std=c99 -Wall -I" RAYLIB_DIR " "
+
 #ifdef _WIN32
     #define ASAN_FLAG ""
 #else
     #define ASAN_FLAG "-fsanitize=address"
 #endif
+
 #ifdef DEBUG
     #define CFLAGS CFLAGS_COMMON "-Wextra -pedantic -g " ASAN_FLAG " -DDEBUG "
 #else
     #define CFLAGS CFLAGS_COMMON "-O2 "
 #endif
+
 #define CFLAGS_SERVER CFLAGS
 #define CFLAGS_CLIENT CFLAGS RAYLIB_INCLUDE "-Wno-unused-function -Wno-unused-parameter "
 
@@ -56,16 +64,16 @@
         #define LDFLAGS "-mwindows -static -static-libgcc -s "
     #endif
     #define LDFLAGS_CLIENT LDFLAGS RAYLIB_LINK "-lraylib -lpthread -lopengl32 -lgdi32 -lwinmm -lkernel32 -luser32 -lshell32 -lws2_32 "
-    #define LDFLAGS_SERVER LDFLAGS
+    #define LDFLAGS_SERVER ""
 #elif defined(__linux__)
-    #define LDFLAGS "-lm -lpthread "
-    #define LDFLAGS_SERVER LDFLAGS
-    #define LDFLAGS_CLIENT_COMMON LDFLAGS RAYLIB_LINK "-lraylib -lGL -ldl -lrt "
     #ifdef USE_WAYLAND_DISPLAY
-        #define LDFLAGS_CLIENT LDFLAGS_CLIENT_COMMON "-lwayland-client -lwayland-cursor -lwayland-egl -lxkbcommon "
+        #define LDFLAGS_DISPLAY "-lwayland-client -lwayland-cursor -lwayland-egl -lxkbcommon "
     #else
-        #define LDFLAGS_CLIENT LDFLAGS_CLIENT_COMMON "-lX11 " /* "-lXrandr -lXinerama -lXi -lXxf86vm -lXcursor " */
+        #define LDFLAGS_DISPLAY "-lX11 " /* "-lXrandr -lXinerama -lXi -lXxf86vm -lXcursor " */
     #endif
+    #define LDFLAGS "-lm -lpthread "
+    #define LDFLAGS_CLIENT LDFLAGS RAYLIB_LINK "-lraylib -lGL -ldl -lrt " LDFLAGS_DISPLAY
+    #define LDFLAGS_SERVER LDFLAGS
 #elif defined(__APPLE__)
     #define LDFLAGS_SERVER ""
     #define LDFLAGS_CLIENT RAYLIB_LINK "-lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreAudio -framework CoreVideo "
@@ -75,15 +83,24 @@
     #define LDFLAGS_CLIENT LDFLAGS RAYLIB_LINK "-lraylib -lGL -lX11 -lXrandr -lXinerama -lXi -lXxf86vm -lXcursor "
 #endif
 
-#define SRC_DIR "src" PATH_SEP
-#define BUILD_DIR ".build" PATH_SEP
-
 #ifdef _WIN32
     #define SERVER "server.exe"
     #define CLIENT "client.exe"
 #else
     #define SERVER "server"
     #define CLIENT "client"
+#endif
+
+#ifndef DISABLE_ANSI_CODES
+    #define ANSI_CLEAR     "\033[0m"
+    #define ANSI_BOLD      "\033[1m"
+    #define ANSI_RED       "\033[31m"
+    #define ANSI_GREEN     "\033[32m"
+#else
+    #define ANSI_CLEAR
+    #define ANSI_BOLD
+    #define ANSI_RED
+    #define ANSI_GREEN
 #endif
 
 #define ERR(str)                                                              \
@@ -99,7 +116,7 @@
     } while (0)
 
 
-#define FILE_NEWER(st1, st2) ((st1).st_mtime > (st2).st_mtime)
+#define FILE_NEWER(st1, st2) ((st1).st_mtime >= (st2).st_mtime)
 
 char *strdup(const char *str) {
     int len = strlen(str);
@@ -127,6 +144,8 @@ void clean(void) {
             do {
                 char *file = calloc(sizeof(BUILD_DIR) + strlen(FindFileData.cFileName), sizeof(*file));
                 sprintf(file, BUILD_DIR "%s", FindFileData.cFileName);
+
+                printf("remove %s\n", file);
                 remove(file);
                 free(file);
             } while (FindNextFile(hFind, &FindFileData));
@@ -146,8 +165,10 @@ void clean(void) {
                 struct stat st;
                 if (stat(file, &st) == 0 && !S_ISDIR(st.st_mode)) {
                     char *ext = strrchr(file, '.');
-                    if (strcmp(ext, ".o") == 0)
+                    if (strcmp(ext, ".o") == 0) {
+                        printf("remove %s\n", file);
                         remove(file);
+                    }
                 }
                 free(file);
             }
@@ -155,7 +176,10 @@ void clean(void) {
         }
     #endif
 
+    // Remove target files
+    printf("remove " SERVER "\n");
     remove(SERVER);
+    printf("remove " CLIENT "\n");
     remove(CLIENT);
 }
 
@@ -195,7 +219,7 @@ int compile_file(char *src_file, char **dependency_files, char *cflags, char *ou
             for (char **dependency = dependency_files; *dependency != NULL; dependency++) {
                 struct stat st_dep;
                 if (stat(*dependency, &st_dep) != 0) {
-                    printf("dependency file %s does not exist\n", *dependency);
+                    printf(ANSI_RED "dependency file %s does not exist\n" ANSI_CLEAR, *dependency);
                     return 1;
                 }
                 if (FILE_NEWER(st_dep, st_obj)) {
@@ -244,6 +268,7 @@ int link_prog(char **obj_files, int files_count, char *ldflags, char *out) {
     return r;
 }
 
+// src/file.c -> .build/file.o
 char *src_to_build_path(char *src_file) {
     char *buffer = calloc(strlen(src_file) - sizeof(SRC_DIR) + sizeof(BUILD_DIR) + 1, sizeof(*buffer));
     strcpy(buffer, BUILD_DIR);
@@ -257,6 +282,7 @@ char *src_to_build_path(char *src_file) {
     return buffer;
 }
 
+// files_count - number of source files
 BuildStatus build_prog(char **files, int files_count, char *cflags, char *ldflags, char *out) {
     printf("building %s...\n", out);
     
@@ -274,12 +300,13 @@ BuildStatus build_prog(char **files, int files_count, char *cflags, char *ldflag
                 for (int i = 0; i < obj_files_count; i++)
                     free(obj_files[i]);
                 free(obj_files);
-                printf("%s compilation error!\n", out);
+                printf(ANSI_BOLD ANSI_RED "%s compilation error!\n" ANSI_CLEAR, out);
                 return BUILD_COMPILATION_ERR;
             }
             idx++;
         }
-        prev_null = (*(file++) == NULL);
+        prev_null = (*file == NULL);
+        file++;
     }
     
     int link_res = link_prog(obj_files, files_count, ldflags, out);
@@ -289,20 +316,19 @@ BuildStatus build_prog(char **files, int files_count, char *cflags, char *ldflag
     free(obj_files);
 
     if (link_res == 0) {
-        printf("%s built successfully!\n", out);
+        printf(ANSI_BOLD "%s built successfully!\n" ANSI_CLEAR, out);
         return BUILD_OK;
     } else {
-        printf("%s linkage error!\n", out);
+        printf(ANSI_BOLD ANSI_RED "%s linkage error!\n" ANSI_CLEAR, out);
         return BUILD_LINK_ERR;
     }
-
-    return (link_res == 0)? BUILD_OK : BUILD_LINK_ERR;
 }
 
 int count_src_files(char **files) {
     int files_count = 0;
     char **file = files;
     bool prev_null = true;
+
     while (1) {
         if (*file == NULL) {
             if (prev_null)
@@ -310,10 +336,11 @@ int count_src_files(char **files) {
             else
                 files_count++;
         }
-        prev_null = (*file == NULL);
         
+        prev_null = (*file == NULL);
         file++;
     }
+
     return files_count;
 }
 
@@ -377,22 +404,22 @@ int main(int argc, char **argv) {
     
     /* FILES FORMAT
     char *files[] = {
-        "src1.c", "dependency1.h" "dependency2.h", ..., NULL
+        "src1.c", "dependency1.h" "dependency2.h", ..., NULL,
         "src2.c", "dependency1.h", ..., NULL,
         "src3.c", "dependency2.h", ..., NULL,
         ...
         NULL
     };
-    // files_count - number of source files
     */
 
     if (build_server) {
         char *server_files[] = {
-            SRC_DIR "server.c",     SRC_DIR "boids.h", SRC_DIR "network.h", SRC_DIR "logging.h", SRC_DIR "queue.h", SRC_DIR "kdtree.h", NULL,
-            SRC_DIR "boids.c",      SRC_DIR "boids.h", NULL,
+            SRC_DIR "server.c",     SRC_DIR "boids.h", SRC_DIR "network.h", SRC_DIR "logging.h",
+                                      SRC_DIR "queue.h", SRC_DIR "kdtree.h", RAYLIB_DIR, NULL,
+            SRC_DIR "boids.c",      SRC_DIR "boids.h", RAYLIB_DIR, NULL,
             SRC_DIR "network.c",    SRC_DIR "network.h", SRC_DIR "boids.h", SRC_DIR "winsupport.h", NULL,
             SRC_DIR "logging.c",    SRC_DIR "logging.h", NULL,
-            SRC_DIR "kdtree.c",     SRC_DIR "kdtree.h", SRC_DIR "boids.h", NULL,
+            SRC_DIR "kdtree.c",     SRC_DIR "kdtree.h", SRC_DIR "boids.h", RAYLIB_DIR, NULL,
             NULL
         };
 
@@ -402,12 +429,13 @@ int main(int argc, char **argv) {
 
     if (build_client) {
         char *client_files[] = {
-            SRC_DIR "client.c",     SRC_DIR "boids.h", SRC_DIR "network.h", SRC_DIR "logging.h", SRC_DIR "conf.h", SRC_DIR "queue.h", SRC_DIR "kdtree.h", SRC_DIR "winsupport.h", NULL,
-            SRC_DIR "boids.c",      SRC_DIR "boids.h", NULL,
+            SRC_DIR "client.c",     SRC_DIR "boids.h", SRC_DIR "network.h", SRC_DIR "logging.h", SRC_DIR "conf.h",
+                                      SRC_DIR "queue.h", SRC_DIR "kdtree.h", SRC_DIR "winsupport.h", RAYLIB_DIR, NULL,
+            SRC_DIR "boids.c",      SRC_DIR "boids.h", RAYLIB_DIR, NULL,
             SRC_DIR "network.c",    SRC_DIR "network.h", SRC_DIR "boids.h", SRC_DIR "winsupport.h", NULL,
             SRC_DIR "logging.c",    SRC_DIR "logging.h", NULL,
             SRC_DIR "conf.c",       SRC_DIR "conf.h", NULL,
-            SRC_DIR "kdtree.c",     SRC_DIR "kdtree.h", SRC_DIR "boids.h", NULL,
+            SRC_DIR "kdtree.c",     SRC_DIR "kdtree.h", SRC_DIR "boids.h", RAYLIB_DIR, NULL,
             NULL
         };
 

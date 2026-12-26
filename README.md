@@ -165,10 +165,10 @@ You can define macros in `build.c` for customizing build process:
   - `CC` - C Compiler (default: `"cc"`)
   - `DEBUG` - Use debugging flags
   - `USE_WAYLAND_DISPLAY` - Build with Wayland support instead of X11 on Linux (client only)
-  - `RAYLIB_PATH` - Path to the Raylib repository (client only)
+  - `CUSTOM_RAYLIB_PATH` - Path to the Raylib repository (client only)
 
 For Example:
 ```sh
-cc build.c -o build -DCC=\"tcc\" -DDEBUG -DUSE_WAYLAND_DISPLAY -DRAYLIB_PATH=\"~/raylib\"
+cc build.c -o build -DCC=\"tcc\" -DDEBUG -DUSE_WAYLAND_DISPLAY -DCUSTOM_RAYLIB_PATH=\"~/raylib\"
 ./build all
 ```
