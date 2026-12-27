@@ -1,3 +1,22 @@
+#ifndef USE_EPOLL
+    #define USE_EPOLL 1
+#endif
+#ifndef USE_EVENTFD
+    #define USE_EVENTFD 1
+#endif
+
+#if !USE_EVENTFD
+    #undef USE_EPOLL
+    #define USE_EPOLL 0
+#endif
+
+/* ALLOWED FLAGS COMBINATIONS
+USE_EPOLL USE_EVENTFD
+1         1           <-- default
+0         1
+0         0
+*/
+
 #if defined(__linux__) && (_POSIX_C_SOURCE < 199309L)
     #undef _POSIX_C_SOURCE
     #define _POSIX_C_SOURCE 199309L
@@ -5,8 +24,12 @@
 
 #include <sys/socket.h>
 #include <arpa/inet.h>
-#include <sys/epoll.h>
 #include <netinet/tcp.h>
+#if USE_EPOLL
+    #include <sys/epoll.h>
+#else
+    #include <sys/select.h>
+#endif
 
 #include <errno.h>
 #include <stddef.h>
@@ -20,8 +43,10 @@
 #include <pthread.h>
 #include <string.h>
 #include <signal.h>
-#include <sys/eventfd.h>
 #include <ctype.h>
+#if USE_EVENTFD
+    #include <sys/eventfd.h>
+#endif
 
 #define RAYMATH_STATIC_INLINE
 #include <raylib.h>
@@ -41,6 +66,11 @@
 #define MAX_APPROVING_QUEUE_LEN 10
 #define MAX_PACKET_SIZE (1024*64)
 #define DEFAULT_TPS 15
+
+#if !USE_EPOLL
+    // 1020 = 1024 - 4 = 1024 - udp - tcp - stdin - eventfd
+    #define MAX_CLIENTS 1020
+#endif
 
 #define ERR(str)                                                                                     \
     do {                                                                                             \
@@ -146,7 +176,9 @@ Room *rooms[MAX_ROOMS] = { 0 };
 int32_t last_room_idx = -1;
 
 // When the main thread receives the event, it will close all clients from the list
-int close_clients_event = 0; // eventfd
+#if USE_EVENTFD
+    int close_clients_event = 0; // eventfd
+#endif
 int close_clients_count = 0;
 pthread_mutex_t close_clients_mtx;
 typedef struct {
@@ -159,7 +191,7 @@ typedef struct {
 CloseClientData close_clients_data[MAX_CLOSE_CLIENT_COUNT] = { 0 };
 
 int chunk_size = CHUNK_SIZE_PIXELS, epfd, tcp_fd, udp_fd;
-bool udp_opened = false;
+bool udp_open = false;
 long max_fd;
 int tps = DEFAULT_TPS;
 
@@ -279,7 +311,9 @@ void close_client(int fd, DisconnectionReason reason, bool cl_room) {
 
     if (!room_closed) {
         // Close files
-        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+        #if USE_EPOLL
+            epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+        #endif
         close(fd);
 
         if (p->approving_queue.max_len != 0) free(p->approving_queue.items);
@@ -343,8 +377,10 @@ void pending_close_client(int fd, DisconnectionReason reason, bool cl_room) {
         CloseClientData new_data = {.fd = fd, .reason = reason, .cl_room = cl_room};
         close_clients_data[close_clients_count++] = new_data;
 
-        uint64_t count = 1;
-        write(close_clients_event, &count, sizeof(count));
+        #if USE_EVENTFD
+            uint64_t count = 1;
+            write(close_clients_event, &count, sizeof(count));
+        #endif
     }
 
     pthread_mutex_unlock(&close_clients_mtx);
@@ -575,7 +611,7 @@ void *room_thread_fn(void *args) {
             for (int i = 0; i < room->joined_players; i++) {
                 Player *p = room->players[i];
 
-                if (udp_opened && p->udp_enabled) {
+                if (udp_open && p->udp_enabled) {
                     send_udp = true;
                 } else {
                     // Send by TCP
@@ -1778,14 +1814,37 @@ void quit(int sig) {
 
     pthread_mutex_destroy(&close_clients_mtx);
     
-    close(close_clients_event);
-    close(epfd);
+    #if USE_EVENTFD
+        close(close_clients_event);
+    #endif
+    #if USE_EPOLL
+        close(epfd);
+    #endif
     close(tcp_fd);
-    if (udp_opened)
+    if (udp_open)
         close(udp_fd);
 
     exit(sig);
 }
+
+typedef enum {
+    PROCESS_UDP_OK,
+    PROCESS_UDP_INVALID_PACKET,
+    PROCESS_UDP_ERROR
+} UDPResult;
+
+typedef enum {
+    PROCESS_STDIN_OK,
+    PROCESS_STDIN_INVALID_COMMAND,
+    PROCESS_STDIN_EXIT,
+    PROCESS_STDIN_ERROR,
+} StdinResult;
+
+int accept_new_connections(struct sockaddr_in tcp_servaddr); // Accept all pending connections
+int process_tcp(int fd); // Process client's TCP socket
+UDPResult process_udp(); // Process UDP connection
+StdinResult process_stdin(); // Process standard input
+int process_close_clients_event(); // Close clients that are in the list
 
 int main(int argc, char **argv) {
     unsigned short tcp_port = TCP_PORT, udp_port = UDP_PORT;
@@ -1907,6 +1966,8 @@ int main(int argc, char **argv) {
         set_log_config(NULL, /*print_time=*/ true, /*stdout*/ L_INFO, /*file*/ L_DEBUG);
     #endif
 
+    printf("multiplexing: %s\n", USE_EPOLL ? "epoll" : "select");
+    printf("eventfd: %s\n", USE_EVENTFD ? "enabled" : "disabled");
     printf("chunk: %d pixels\n", chunk_size);
     printf("target tps: %d\n", tps);
     
@@ -1914,7 +1975,7 @@ int main(int argc, char **argv) {
     players = calloc(max_fd, sizeof(Player*));
     
     // Create a TCP socket
-    bool tcp_opened = false;
+    bool tcp_open = false;
     tcp_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (tcp_fd < 0) {
         perror("socket tcp_fd");
@@ -1950,10 +2011,10 @@ int main(int argc, char **argv) {
     }
 
     write_log(L_INFO, "opened a TCP socket on port %d\n", tcp_port);
-    tcp_opened = true;
+    tcp_open = true;
 
     tcp_fail: {
-        if (!tcp_opened) {
+        if (!tcp_open) {
             write_log(L_WARNING, "failed to open a TCP socket on port %d\n", tcp_port);
             close(tcp_fd);
             return 1;
@@ -1987,251 +2048,418 @@ int main(int argc, char **argv) {
     }
 
     write_log(L_INFO, "opened a UDP socket on port %d\n", udp_port);
-    udp_opened = true;
+    udp_open = true;
 
     udp_fail: {
-        if (!udp_opened)
+        if (!udp_open)
             write_log(L_WARNING, "failed to open a UDP socket on port %d\n", udp_port);
     }
 
-    // Create epoll instance
-    struct epoll_event event, events[MAX_EVENTS];
-    epfd = epoll_create1(0);
-    if (epfd < 0) {
-        perror("epoll_create1");
-        close(tcp_fd);
-        return 1;
-    }
-
-    // Add tcp_fd to epoll
-    event.events = EPOLLIN;
-    event.data.fd = tcp_fd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, tcp_fd, &event)) {
-        perror("epoll_ctl tcp_fd");
-        close(tcp_fd);
-        if (udp_opened)
-            close(udp_fd);
-        close(epfd);
-        return 1;
-    }
-
-    // Add udp_fd to epoll
-    if (udp_opened) {
-        event.events = EPOLLIN;
-        event.data.fd = udp_fd;
-        if (epoll_ctl(epfd, EPOLL_CTL_ADD, udp_fd, &event)) {
-            write_log(L_ERROR, "failed to add a UDP socket to epoll");
-            perror("epoll_ctl udp_fd");
-            close(udp_fd);
+    // Create event_fd
+    #if USE_EVENTFD
+        close_clients_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (close_clients_event < 0) {
+            perror("eventfd");
+            close(tcp_fd);
+            if (udp_open)
+                close(udp_fd);
+            close(epfd);
+            return 1;
         }
-    }
-
-    // Create event_fd and add it to epoll
-    close_clients_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (close_clients_event < 0) {
-        perror("eventfd");
-        close(tcp_fd);
-        if (udp_opened)
-            close(udp_fd);
-        close(epfd);
-        return 1;
-    }
-    event.events = EPOLLIN;
-    event.data.fd = close_clients_event;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, close_clients_event, &event)) {
-        perror("epoll_ctl event_fd");
-        close(tcp_fd);
-        if (udp_opened)
-            close(udp_fd);
-        close(epfd);
-        return 1;
-    }
+    #endif
     pthread_mutex_init(&close_clients_mtx, NULL);
-    
-    if (fcntl(STDIN_FILENO, F_GETFD) != -1) {
-        // Make stdin nonblocking
+
+    // Make stdin nonblocking
+    bool stdin_open = fcntl(STDIN_FILENO, F_GETFD) != -1;
+    if (stdin_open) {
         int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
         fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    
-        // Add stdin to epoll
-        event.events = EPOLLIN;
-        event.data.fd = STDIN_FILENO;
-        if (epoll_ctl(epfd, EPOLL_CTL_ADD, STDIN_FILENO, &event)) {
-            perror("epoll_ctl stdin");
-            write_log(L_WARNING, "stdin is invalid\n");
-        }
     } else {
         write_log(L_WARNING, "stdin is closed\n");
     }
+    
+    #if USE_EPOLL
+        // Create epoll instance
+        struct epoll_event event, events[MAX_EVENTS];
+        epfd = epoll_create1(0);
+        if (epfd < 0) {
+            perror("epoll_create1");
+            close(tcp_fd);
+            return 1;
+        }
+
+        // Add tcp_fd to epoll
+        event.events = EPOLLIN;
+        event.data.fd = tcp_fd;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, tcp_fd, &event)) {
+            perror("epoll_ctl tcp_fd");
+            close(tcp_fd);
+            if (udp_open)
+                close(udp_fd);
+            close(epfd);
+            return 1;
+        }
+
+        // Add udp_fd to epoll
+        if (udp_open) {
+            event.events = EPOLLIN;
+            event.data.fd = udp_fd;
+            if (epoll_ctl(epfd, EPOLL_CTL_ADD, udp_fd, &event)) {
+                write_log(L_ERROR, "failed to add a UDP socket to epoll");
+                perror("epoll_ctl udp_fd");
+                close(udp_fd);
+            }
+        }
+
+        // Add event_fd to epoll
+        event.events = EPOLLIN;
+        event.data.fd = close_clients_event;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, close_clients_event, &event)) {
+            perror("epoll_ctl event_fd");
+            close(tcp_fd);
+            if (udp_open)
+                close(udp_fd);
+            close(epfd);
+            pthread_mutex_destroy(&close_clients_mtx);
+            return 1;
+        }
+
+        // Add stdin to epoll
+        if (stdin_open) {
+            event.events = EPOLLIN;
+            event.data.fd = STDIN_FILENO;
+            if (epoll_ctl(epfd, EPOLL_CTL_ADD, STDIN_FILENO, &event)) {
+                perror("epoll_ctl stdin");
+                write_log(L_WARNING, "stdin is invalid\n");
+            }
+        }
+    #else
+        fd_set read_fds;
+        // fd_set write_fds;
+        fd_set except_fds;
+        struct timeval timeout;
+    #endif // USE_EPOLL
     
     signal(SIGINT, quit);
     
     bool running = true;
     while (running) {
-        int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            perror("epoll_wait");
-            break;
-        }
+        #if USE_EPOLL
+            int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                perror("epoll_wait");
+                break;
+            }
 
-        for (int i = 0; i < n; i++) {
-            int fd = events[i].data.fd;
-            if (fd == tcp_fd) {
-                // Accept all pending connections
-                while (1) {
-                    struct sockaddr_in client_addr;
-                    socklen_t client_len = sizeof(client_addr);
-                    int client_fd = accept(tcp_fd, (struct sockaddr*)&client_addr, &client_len);
-                    if (client_fd < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        perror("accept");
-                        break;
-                    }
-                    int flags = fcntl(client_fd, F_GETFL, 0);
-                    fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
-
-                    if (client_fd >= max_fd) {
-                        close(client_fd);
-                        continue;
-                    }
-
-                    Player *player = malloc(sizeof(Player));
-                    *player = (Player){.id = (++last_player_id), .tcp_fd = client_fd, .tcp_addr = client_addr,
-                                       .joined = false, .ready = false, .approving_queue = { 0 }, .in_queue = NULL};
-                    players[client_fd] = player;
-
-                    char ip[INET_ADDRSTRLEN];
-                    if (!inet_ntop(tcp_servaddr.sin_family, &client_addr.sin_addr, ip, sizeof(ip)))
-                        strcpy("?", ip);
-                    write_log(L_JOIN, "%s:%d (fd=%d id=%d)\n", ip, ntohs(client_addr.sin_port), client_fd, last_player_id);
-
+            for (int i = 0; i < n; i++) {
+                int fd = events[i].data.fd;
+                if (fd == tcp_fd) {
+                    accept_new_connections(tcp_servaddr);
                     event.events = EPOLLIN | EPOLLRDHUP;
-                    event.data.fd = client_fd;
-                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &event)) {
+                    event.data.fd = fd;
+                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event)) {
                         perror("epoll_ctl");
-                        free(players[client_fd]);
-                        close(client_fd);
+                        free(players[fd]);
+                        close(fd);
+                    }
+                } else if (udp_open && fd == udp_fd) {
+                    UDPResult r = process_udp();
+                    if (r == PROCESS_UDP_ERROR) {
+                        quit(1);
+                    }
+                } else if (events[i].data.fd == STDIN_FILENO) {
+                    StdinResult r = process_stdin();
+                    if (r == PROCESS_STDIN_EXIT || r == PROCESS_STDIN_ERROR) {
+                        quit(r == PROCESS_STDIN_ERROR);
+                    }
+                } else if (events[i].data.fd == close_clients_event) {
+                    process_close_clients_event();
+                } else if (events[i].events & EPOLLERR) {
+                    // Disconnect client
+                    close_client(fd, DISCONNECT_SERVER_ERROR, true);
+                } else {
+                    process_tcp(fd);
+                }
+            }
+        #else // USE_EPOLL
+            int high_fd = 0;
+
+            FD_ZERO(&read_fds);
+            // FD_ZERO(&write_fds);
+            FD_ZERO(&except_fds);
+
+            #if USE_EVENTFD
+                FD_SET(close_clients_event, &read_fds);
+                FD_SET(close_clients_event, &except_fds);
+                high_fd = MAX(high_fd, close_clients_event);
+            #endif
+
+            FD_SET(tcp_fd, &read_fds);
+            FD_SET(tcp_fd, &except_fds);
+            high_fd = MAX(high_fd, tcp_fd);
+
+            if (udp_open) {
+                high_fd = MAX(high_fd, udp_fd);
+                FD_SET(udp_fd, &read_fds);
+                FD_SET(udp_fd, &except_fds);
+            }
+            
+            if (stdin_open) {
+                // max_fd = MAX(max_fd, STDIN_FILENO); // I think 0 cannot be the highest fd
+                FD_SET(STDIN_FILENO, &read_fds);
+                FD_SET(STDIN_FILENO, &except_fds);
+            }
+            
+            int clients = 0;
+            for (long fd = 0; fd < max_fd && clients < MAX_CLIENTS; fd++) {
+                if (players[fd] != NULL) {
+                    high_fd = MAX(high_fd, fd);
+                    FD_SET(fd, &read_fds);
+                    FD_SET(fd, &except_fds);
+                    clients++;
+                }
+            }
+
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 100*1000; // 100 ms
+
+            int ready = select(high_fd+1, &read_fds, NULL, &except_fds, &timeout);
+            if (ready < 0) {
+                perror("select");
+                quit(1);
+            } else if (ready > 0) {
+                if (stdin_open && FD_ISSET(STDIN_FILENO, &read_fds)) {
+                    StdinResult r = process_stdin();
+                    if (r == PROCESS_STDIN_EXIT || r == PROCESS_STDIN_ERROR) {
+                        quit(r == PROCESS_STDIN_ERROR);
                     }
                 }
-            } else if (fd == udp_fd && udp_opened) {
-                struct sockaddr_in client_addr;
-                socklen_t client_len = sizeof(client_addr);
 
-                char buffer[1024];
-                ssize_t n = recvfrom(udp_fd, &buffer, sizeof(buffer), 0, (struct sockaddr*)&client_addr, &client_len);
-                if (n < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                    perror("accept");
-                    break;
+                if (FD_ISSET(tcp_fd, &read_fds)) {
+                    accept_new_connections(tcp_servaddr);
                 }
 
-                uint8_t packet_type = *(uint8_t*)buffer;
-                uint32_t packet_size = ntohl(*(uint32_t*)(buffer + 1));
-                if ((uint32_t)n != (1 + sizeof(packet_size) + packet_size))
-                    continue;
-                char *data = buffer + 1 + sizeof(packet_size);
-
-                if (packet_type == CP_UDP_HELLO) {
-                    /* CP_UDP_HELLO PACKET FORMAT
-                    (uint32 player_id) (int32_t player_tcp_fd)
-                    */
-
-                    if (packet_size != sizeof(uint32_t)*2)
-                        continue;
-
-                    char *d = data;
-
-                    uint32_t player_id = ntohl(POP_DATA(d, uint32_t));
-                    int32_t player_tcp_fd = ntohl(POP_DATA(d, int32_t));
-
-                    if (player_tcp_fd >= max_fd)
-                        continue;
-
-                    Player *p = players[player_tcp_fd];
-
-                    if (p != NULL && p->id == player_id && !p->udp_enabled) {
-                        p->udp_addr = client_addr;
-                        p->udp_set = true;
+                if (FD_ISSET(udp_fd, &read_fds)) {
+                    UDPResult r = process_udp();
+                    if (r == PROCESS_UDP_ERROR) {
+                        quit(1);
                     }
-                } else if (packet_type == CP_UDP_PONG) {
-                    /* CP_UDP_PONG PACKET FORMAT
-                    (uint32 player_id) (int32_t player_tcp_fd)
-                    */
+                }
 
-                    if (packet_size != sizeof(uint32_t)*2)
-                        continue;
+                #if USE_EVENTFD
+                    if (FD_ISSET(close_clients_event, &read_fds)) {
+                        process_close_clients_event();
+                    }
+                #else
+                    process_close_clients_event();
+                #endif
 
-                    char *d = data;
+                if (FD_ISSET(STDIN_FILENO, &except_fds)) {
+                    perror("except_fds stdin");
+                    quit(1);
+                }
 
-                    uint32_t player_id = ntohl(POP_DATA(d, uint32_t));
-                    int32_t player_tcp_fd = ntohl(POP_DATA(d, int32_t));
+                if (FD_ISSET(tcp_fd, &except_fds)) {
+                    perror("except_fds tcp_fd");
+                    quit(1);
+                }
 
-                    if (player_tcp_fd >= max_fd)
-                        continue;
+                if (FD_ISSET(udp_fd, &except_fds)) {
+                    perror("except_fds udp_fd");
+                    quit(1);
+                }
 
-                    Player *p = players[player_tcp_fd];
-                    
-                    if (p != NULL && p->id == player_id) {
-                        p->udp_succes++;
-                        if (p->udp_succes >= 2) {
-                            if (!p->udp_enabled)
-                                write_log(L_DEBUG, "id=%d enabled UDP sync\n", p->id);
-                            p->udp_enabled = true;
-                            p->wait_udp_pong = false;
+                #if USE_EVENTFD
+                    if (FD_ISSET(close_clients_event, &except_fds)) {
+                        perror("except_fds event_fd");
+                        quit(1);
+                    }
+                #endif
+
+                for (long fd = 0; fd < max_fd && clients < MAX_CLIENTS; fd++) {
+                    if (players[fd] != NULL) {
+                        if (FD_ISSET(fd, &read_fds)) {
+                            process_tcp(fd);
+                        }
+                        if (FD_ISSET(fd, &except_fds)) {
+                            perror("except_fds client_fd");
+                            quit(1);
                         }
                     }
                 }
-            } else if (events[i].data.fd == STDIN_FILENO) {
-                // Process standard input
-                char buf[256];
-                ssize_t r = read(STDIN_FILENO, buf, sizeof(buf) - 1);
-                if (r > 0) {
-                    buf[r] = '\0';
-                    if (strcmp(buf, "quit\n") == 0 || strcmp(buf, "q\n") == 0) {
-                        write_log(L_INPUT, "%s", buf);
-                        running = false;
-                        break;
-                    }
-                } else {
-                    running = false;
-                    break;
-                }
-            } else if (events[i].data.fd == close_clients_event) {
-                // Close clients that are in the list
-                pthread_mutex_lock(&close_clients_mtx);
+            }
+        #endif // USE_EPOLL
+    }
 
-                uint64_t count;
-                read(close_clients_event, &count, sizeof(count));
-                for (unsigned int i = 0; i < count; i++) {
-                    CloseClientData client_data = close_clients_data[i];
-                    close_client(client_data.fd, client_data.reason, client_data.cl_room);
-                }
+    quit(0);
+}
 
-                close_clients_count = 0;
 
-                pthread_mutex_unlock(&close_clients_mtx);
-            } else if (events[i].events & EPOLLERR) {
-                // Disconnect client
-                close_client(fd, DISCONNECT_SERVER_ERROR, true);
-            } else {
-                Player *player = players[fd];
-                int fd = player->tcp_fd;
+// Accept all pending connections
+int accept_new_connections(struct sockaddr_in tcp_servaddr) {
+    while (1) {
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        int client_fd = accept(tcp_fd, (struct sockaddr*)&client_addr, &client_len);
+        if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            perror("accept");
+            return 1;
+        }
+        int flags = fcntl(client_fd, F_GETFL, 0);
+        fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
 
-                PacketRecvCode r = client_recv(player);
-                if (players[fd] != NULL) { // Check that player not disconnected
-                    if (r == RECV_ERROR) {
-                        close_client(fd, DISCONNECT_SERVER_ERROR, true);
-                    } else if (r == RECV_INVALID_PACKET) {
-                        send_packet(player->tcp_fd, SP_INVALID_PACKET, NULL, 0, MSG_NOSIGNAL);
-                        close_client(fd, DISCONNECT_PACKET_VIOLATIONS, true);
-                    } else if (r == RECV_CLIENT_CLOSE) {
-                        close_client(fd, DISCONNECT_PLAYER_EXITED, true);
-                    }
-                }
+        if (client_fd >= max_fd) {
+            close(client_fd);
+            continue;
+        }
+
+        Player *player = malloc(sizeof(Player));
+        *player = (Player){.id = (++last_player_id), .tcp_fd = client_fd, .tcp_addr = client_addr,
+                           .joined = false, .ready = false, .approving_queue = { 0 }, .in_queue = NULL};
+        players[client_fd] = player;
+
+        char ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(tcp_servaddr.sin_family, &client_addr.sin_addr, ip, sizeof(ip)))
+            strcpy("?", ip);
+        write_log(L_JOIN, "%s:%d (fd=%d id=%d)\n", ip, ntohs(client_addr.sin_port), client_fd, last_player_id);
+    }
+
+    return 0;
+}
+
+// Process client's TCP socket
+int process_tcp(int fd) {
+    Player *player = players[fd];
+
+    PacketRecvCode r = client_recv(player);
+    if (players[fd] != NULL) { // Check that player not disconnected
+        if (r == RECV_ERROR) {
+            close_client(fd, DISCONNECT_SERVER_ERROR, true);
+        } else if (r == RECV_INVALID_PACKET) {
+            send_packet(player->tcp_fd, SP_INVALID_PACKET, NULL, 0, MSG_NOSIGNAL);
+            close_client(fd, DISCONNECT_PACKET_VIOLATIONS, true);
+        } else if (r == RECV_CLIENT_CLOSE) {
+            close_client(fd, DISCONNECT_PLAYER_EXITED, true);
+        }
+    }
+
+    return 0;
+}
+
+// Process UDP connection
+UDPResult process_udp() {
+    struct sockaddr_in client_addr;
+    socklen_t client_len = sizeof(client_addr);
+
+    char buffer[1024];
+    ssize_t n = recvfrom(udp_fd, &buffer, sizeof(buffer), 0, (struct sockaddr*)&client_addr, &client_len);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return PROCESS_UDP_INVALID_PACKET;
+        perror("accept");
+        return PROCESS_UDP_ERROR;
+    }
+
+    uint8_t packet_type = *(uint8_t*)buffer;
+    uint32_t packet_size = ntohl(*(uint32_t*)(buffer + 1));
+    if ((uint32_t)n != (1 + sizeof(packet_size) + packet_size))
+        return PROCESS_UDP_INVALID_PACKET;
+    char *data = buffer + 1 + sizeof(packet_size);
+
+    if (packet_type == CP_UDP_HELLO) {
+        /* CP_UDP_HELLO PACKET FORMAT
+        (uint32 player_id) (int32_t player_tcp_fd)
+        */
+
+        if (packet_size != sizeof(uint32_t)*2)
+            return PROCESS_UDP_INVALID_PACKET;
+
+        char *d = data;
+
+        uint32_t player_id = ntohl(POP_DATA(d, uint32_t));
+        int32_t player_tcp_fd = ntohl(POP_DATA(d, int32_t));
+
+        if (player_tcp_fd >= max_fd)
+            return PROCESS_UDP_INVALID_PACKET;
+
+        Player *p = players[player_tcp_fd];
+
+        if (p != NULL && p->id == player_id && !p->udp_enabled) {
+            p->udp_addr = client_addr;
+            p->udp_set = true;
+        }
+    } else if (packet_type == CP_UDP_PONG) {
+        /* CP_UDP_PONG PACKET FORMAT
+        (uint32 player_id) (int32_t player_tcp_fd)
+        */
+
+        if (packet_size != sizeof(uint32_t)*2)
+            return PROCESS_UDP_INVALID_PACKET;
+
+        char *d = data;
+
+        uint32_t player_id = ntohl(POP_DATA(d, uint32_t));
+        int32_t player_tcp_fd = ntohl(POP_DATA(d, int32_t));
+
+        if (player_tcp_fd >= max_fd)
+            return PROCESS_UDP_INVALID_PACKET;
+
+        Player *p = players[player_tcp_fd];
+        
+        if (p != NULL && p->id == player_id) {
+            p->udp_succes++;
+            if (p->udp_succes >= 2) {
+                if (!p->udp_enabled)
+                    write_log(L_DEBUG, "id=%d enabled UDP sync\n", p->id);
+                p->udp_enabled = true;
+                p->wait_udp_pong = false;
             }
         }
     }
 
-    quit(0);
+    return PROCESS_UDP_OK;;
+}
+
+// Process standard input
+StdinResult process_stdin() {
+    char buf[256];
+    ssize_t r = read(STDIN_FILENO, buf, sizeof(buf) - 1);
+    if (r > 0) {
+        buf[r] = '\0';
+        if (strcmp(buf, "quit\n") == 0 || strcmp(buf, "q\n") == 0) {
+            write_log(L_INPUT, "%s", buf);
+            return PROCESS_STDIN_EXIT;
+        } else {
+            return PROCESS_STDIN_INVALID_COMMAND;
+        }
+    } else {
+        return PROCESS_STDIN_ERROR;
+    }
+
+    return PROCESS_STDIN_OK;
+}
+
+// Close clients that are in the list
+int process_close_clients_event() {
+    pthread_mutex_lock(&close_clients_mtx);
+
+    uint64_t count;
+    #if USE_EVENTFD
+        read(close_clients_event, &count, sizeof(count));
+    #else
+        count = close_clients_count;
+    #endif
+
+    for (unsigned int i = 0; i < count; i++) {
+        CloseClientData client_data = close_clients_data[i];
+        close_client(client_data.fd, client_data.reason, client_data.cl_room);
+    }
+
+    close_clients_count = 0;
+
+    pthread_mutex_unlock(&close_clients_mtx);
+
+    return 0;
 }

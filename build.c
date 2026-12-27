@@ -23,10 +23,24 @@
     #define CC "cc"
 #endif
 
+// Build server and client with debug
 // #define DEBUG
+
+// Build client with Wayland support instead of X11 on Linux
 // #define USE_WAYLAND_DISPLAY
+
+// Use Raylib headers and libraries from /path/to/raylib/src
 // #define CUSTOM_RAYLIB_PATH "/path/to/raylib"
+
+// Exclude ANSI codes from ./build output
 // #define DISABLE_ANSI_CODES
+
+// Use `select` insted of `epoll` in server.c
+// #define DISABLE_SERVER_EPOLL
+
+// Disable `eventfd` from server.c
+// NOTE: DISABLE_SERVER_EVENTFD automaticaly sets DISABLE_SERVER_EPOLL
+// #define DISABLE_SERVER_EVENTFD
 
 #define RAYLIB_DIR "raylib" PATH_SEP
 #define SRC_DIR "src" PATH_SEP
@@ -54,7 +68,18 @@
     #define CFLAGS CFLAGS_COMMON "-O2 "
 #endif
 
-#define CFLAGS_SERVER CFLAGS
+#ifdef DISABLE_SERVER_EPOLL
+    #define CFLAGS_EPOLL "-DUSE_EPOLL=0 "
+#else
+    #define CFLAGS_EPOLL ""
+#endif
+#ifdef DISABLE_SERVER_EVENTFD
+    #define CFLAGS_EVENTFD "-DUSE_EVENTFD=0 "
+#else
+    #define CFLAGS_EVENTFD ""
+#endif
+
+#define CFLAGS_SERVER CFLAGS CFLAGS_EPOLL CFLAGS_EVENTFD
 #define CFLAGS_CLIENT CFLAGS RAYLIB_INCLUDE "-Wno-unused-function -Wno-unused-parameter "
 
 #if defined(_WIN32)
@@ -75,12 +100,12 @@
     #define LDFLAGS_CLIENT LDFLAGS RAYLIB_LINK "-lraylib -lGL -ldl -lrt " LDFLAGS_DISPLAY
     #define LDFLAGS_SERVER LDFLAGS
 #elif defined(__APPLE__)
-    #define LDFLAGS_SERVER ""
     #define LDFLAGS_CLIENT RAYLIB_LINK "-lraylib -framework OpenGL -framework Cocoa -framework IOKit -framework CoreAudio -framework CoreVideo "
+    #define LDFLAGS_SERVER ""
 #elif defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
     #define LDFLAGS "-lm -lpthread "
-    #define LDFLAGS_SERVER LDFLAGS
     #define LDFLAGS_CLIENT LDFLAGS RAYLIB_LINK "-lraylib -lGL -lX11 -lXrandr -lXinerama -lXi -lXxf86vm -lXcursor "
+    #define LDFLAGS_SERVER ""
 #endif
 
 #ifdef _WIN32
