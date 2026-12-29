@@ -125,7 +125,8 @@ typedef enum {
 #define PUSH_STRING(pointer, string)                                                                 \
     do {                                                                                             \
         char *s = string;                                                                            \
-        while (*s) *((pointer)++) = *(s++);                                                          \
+        while (*s) *((pointer)++) = *(s++)                                                           \
+            ;                                                                                        \
     } while (0)
 
 #define POP_DATA(pointer, type) ((pointer) += sizeof(type), *(type*)((pointer) - sizeof(type)))
@@ -138,7 +139,8 @@ typedef enum {
     do {                                                                                             \
         char *s = string;                                                                            \
         int len = 0;                                                                                 \
-        while (*(pointer) && (len++) < (max_len)) *((pointer)++) = *(s++);                           \
+        while (*(pointer) && (len++) < (max_len)) *((pointer)++) = *(s++)                            \
+            ;                                                                                        \
     } while (0)
 
 int send_all(int fd, void *buf, size_t n, int flags); // Send n bytes from buf

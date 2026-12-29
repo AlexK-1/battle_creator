@@ -127,7 +127,7 @@ Control:
 ### GUI
 
 You can launch the game without any command-line arguments, and then it will open in the main menu.
-From the main menu you can navigate to other menus that replicate the functionality os CLI.
+From the main menu you can navigate to other menus that replicate the functionality of CLI.
 
 I hope that interface is simple enough to understand without additional documentation, so I won't describe it here.
 

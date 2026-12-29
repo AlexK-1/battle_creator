@@ -84,31 +84,6 @@ USE_EPOLL USE_EVENTFD
         exit(EXIT_FAILURE);                                                                          \
     } while (0)
 
-#define PUSH_DATA(pointer, type, data) (*(type*)(pointer) = (type)(data), (pointer) += sizeof(type))
-#define PUSH_MEM(pointer, data, len)                                                                 \
-    do {                                                                                             \
-        memcpy((pointer), (data), (len));                                                            \
-        (pointer) += (len);                                                                          \
-    } while (0)
-#define PUSH_STRING(pointer, string)                                                                 \
-    do {                                                                                             \
-        char *s = string;                                                                            \
-        while (*s) *((pointer)++) = *(s++);                                                          \
-    } while (0)
-
-#define POP_DATA(pointer, type) ((pointer) += sizeof(type), *(type*)((pointer) - sizeof(type)))
-#define POP_MEM(pointer, data, len)                                                                  \
-    do {                                                                                             \
-        memcpy((data), (pointer), (len));                                                            \
-        (pointer) += (len);                                                                          \
-    } while (0)
-#define POP_STRING(pointer, string, max_len)                                                         \
-    do {                                                                                             \
-        char *s = string;                                                                            \
-        int len = 0;                                                                                 \
-        while (*(pointer) && (len++) < (max_len)) *((pointer)++) = *(s++);                           \
-    } while (0)
-
 
 /*
 join -> room
@@ -2156,13 +2131,6 @@ int main(int argc, char **argv) {
                 int fd = events[i].data.fd;
                 if (fd == tcp_fd) {
                     accept_new_connections(tcp_servaddr);
-                    event.events = EPOLLIN | EPOLLRDHUP;
-                    event.data.fd = fd;
-                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event)) {
-                        perror("epoll_ctl");
-                        free(players[fd]);
-                        close(fd);
-                    }
                 } else if (udp_open && fd == udp_fd) {
                     UDPResult r = process_udp();
                     if (r == PROCESS_UDP_ERROR) {
@@ -2324,6 +2292,17 @@ int accept_new_connections(struct sockaddr_in tcp_servaddr) {
         if (!inet_ntop(tcp_servaddr.sin_family, &client_addr.sin_addr, ip, sizeof(ip)))
             strcpy("?", ip);
         write_log(L_JOIN, "%s:%d (fd=%d id=%d)\n", ip, ntohs(client_addr.sin_port), client_fd, last_player_id);
+
+        #if USE_EPOLL
+            struct epoll_event event;
+            event.events = EPOLLIN | EPOLLRDHUP;
+            event.data.fd = client_fd;
+            if (epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &event)) {
+                perror("epoll_ctl");
+                free(players[client_fd]);
+                close(client_fd);
+            }
+        #endif
     }
 
     return 0;
