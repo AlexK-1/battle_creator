@@ -115,10 +115,16 @@ typedef struct {
     BoidIndex nearest_enemy_idx, boid_idx;
 } BaseBoid; // Default boid
 
+typedef enum {
+    OT_NONE,
+    OT_DIRECTION,
+    OT_POINT,
+} OrderMovementType; // OT = Order Type (I coult not come up with a better name, sorry)
+
 typedef struct {
     Vector2 order_vector;
     uint16_t order_timer;
-    bool direction_order, point_order;
+    uint8_t order_type; // OrderMovementType
 } OrderBoidPart; // Order fields for boids
 
 typedef struct {

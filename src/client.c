@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <ctype.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <math.h>
@@ -39,6 +38,9 @@
 
 #define WINDOW_WIDTH 800
 #define WINDOW_HEIGHT 450
+
+#define TARGET_FPS 60
+#define TARGET_TPS 60
 
 #define DEFAULT_PLAYERS_COUNT 2
 #define DEFAULT_WORLD_SIZE_X 10050
@@ -406,7 +408,9 @@ int _check_field(int condition, uint8_t packet_type) {
     if (condition)
         return 0;
 
+    // TODO: print packet data in debugging
     log_message(&ctx.log, L_ERROR, "invalid SP#%d packet: field check failed\n", packet_type);
+
     pthread_mutex_unlock(&areas_mtx);
     pthread_mutex_unlock(&boids_mtx);
     pthread_mutex_unlock(&running_mtx);
@@ -1357,7 +1361,7 @@ char *autocomplete_word(char *word) {
 
 #define CHECK_ADMIN()                                                                              \
     if (get_player_idx(ctx.players, ctx.player_id) != 0) {                                         \
-        log_message(&ctx.log, L_WARNING, "command %s is not available\n", argv[0]);                  \
+        log_message(&ctx.log, L_WARNING, "command %s is not available\n", argv[0]);                \
         return 1;                                                                                  \
     }
 
@@ -2100,6 +2104,7 @@ Texture2D generate_boids_texture(Image image, Color clothes_tint) {
 
 void open_settings(const char *file_name) {
     // Open settings file for reading
+    write_log(L_DEBUG, "open '%s' settings file\n", ctx.settings_file_name);
     FILE *settings_file = fopen(file_name, "r");
     ctx.save_settings_file = true;
     
@@ -2310,6 +2315,7 @@ void save_settings() {
         }
         
         // Save config file
+        write_log(L_DEBUG, "save '%s' settings file\n", ctx.settings_file_name);
         config_write_table(ctx.settings, settings_file);
         fclose(settings_file);
     }
@@ -2770,9 +2776,9 @@ int main(int argc, char **argv) {
     #else
         SetTraceLogLevel(LOG_INFO);
     #endif
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE); // FLAG_FULLSCREEN_MODE
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
     InitWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "Battle creator");
-    SetTargetFPS(60);
+    SetTargetFPS(TARGET_FPS);
     SetExitKey(0);
     ctx.raylib_initialized = true;
 
@@ -2807,15 +2813,11 @@ int main(int argc, char **argv) {
     // dm = display mode
     int dm_message_timer = 0;
     bool dm_message_show = false;
-    char *dm_message_text;
+    char *dm_message_text = NULL;
 
     while (!exit_window) {
-        if (WindowShouldClose()) {
-            if (ctx.menu == MENU_GAME)
-                ctx.foreground_menu = FGMENU_CLOSE_GAME; // Show exit message
-            else
-                exit_window = true; // Close game
-        }
+        if (WindowShouldClose())
+            exit_window = true; // Close game
 
         // Esc = in MENU_GAME show pause menu, else show exit menu
         // Shift + Esc = show exit menu
@@ -2931,23 +2933,23 @@ int main(int argc, char **argv) {
         }
         
         // Draw a display mode message (appears for 2.5 seconds, then disappears in 1 second)
-        if (dm_message_show) {
+        if (dm_message_show && dm_message_text != NULL) {
             Rectangle msg_recatangle = (Rectangle){0, 100, ctx.screen_width, 30};
             STYLE_START(DEFAULT, TEXT_SIZE, ctx.font_size);
-            GuiDrawText(dm_message_text, msg_recatangle, TEXT_ALIGN_CENTER, ColorAlpha(BLACK, 1 - ((dm_message_timer - 2.5*60) / 60.0f)));
+            GuiDrawText(dm_message_text, msg_recatangle, TEXT_ALIGN_CENTER, ColorAlpha(BLACK, 1 - ((dm_message_timer - 2.5f * TARGET_FPS) / TARGET_FPS)));
             STYLE_END();
 
             dm_message_timer++;
-            if (dm_message_timer > 3.5*60)
+            if (dm_message_timer > 3.5*TARGET_FPS)
                 dm_message_show = false;
         }
 
         GuiUnlock();
         
         // Display a message before exiting
-        if (ctx.foreground_menu == FGMENU_CLOSE_GAME && old_fgmenu == ctx.foreground_menu) {
-            ctx.foreground_menu = FGMENU_CLOSE_GAME;
-
+        if (ctx.foreground_menu == FGMENU_CLOSE_GAME 
+            && old_fgmenu == ctx.foreground_menu // This is necessary for smooth menu switching without flickering
+        ) {
             DrawRectangle(0, 0, ctx.screen_width, ctx.screen_height, Fade(RAYWHITE, 0.8f));
             int btn_active = -1;
             GuiMessageBox((Rectangle){ (float)GetScreenWidth()/2 - 125, (float)GetScreenHeight()/2 - 50, 250, 100 }, 
@@ -4735,20 +4737,35 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
     static int line_points_count = 0;
     static float line_len = 0.0f;
 
+    #define MAX_ACC 1.0
+    static double acc_time = 0.0;
+    static BoidIndex next_update_boid = 0;
+    static int tps = 0;
+    static int ticks = 0; // Number of ticks
+    static double prev_second = 0; // Time of the last TPS measurement (it occurs once per second)
+    
     if (reset) {
         prev_mouse_position = (Vector2){NAN, NAN};
+
         for (int i = 0; i < TEAMS_COUNT; i++)
             areas_size[i] = 0;
+
         line_points_count = 0;
         line_len = 0.0f;
+
+        acc_time = 0.0;
+        next_update_boid = 0;
+        tps = 0;
+        ticks = 0;
+        prev_second = GetTime();
     }
     
     GameMenu next_menu = 0;
-    
+
     // Areas mode
     if (ctx.mode == MODE_AREAS) {
         // Selecting
-        if (GET_EVENT(IE_ACTION) && ctx.areas_count < MAX_AREAS_COUNT && (ctx.selecting_team == -1 || ctx.teams_used[ctx.selecting_team])) {
+        if (GET_EVENT(IE_ACTION) && ctx.areas_count < (MAX_AREAS_COUNT-5) && (ctx.selecting_team == -1 || ctx.teams_used[ctx.selecting_team])) {
             int x = roundf(ctx.mouse_position.x/BOID_SIZE);
             if (x < 0) x = 0;
             if (x > ctx.world_size.x/BOID_SIZE) x = ctx.world_size.x/BOID_SIZE;
@@ -5176,8 +5193,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
             
                 order_data->order_vector = point;
                 order_data->order_timer = Vector2Distance(nearest_boid->pos, point) / BOID_MIN_SPEED;
-                order_data->point_order = true;
-                order_data->direction_order = false;
+                order_data->order_type = OT_POINT;
                 nearest_boid->kdtree_is_used = true;
             
                 path_len += interval;
@@ -5197,8 +5213,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
                 
                     order_data->order_vector = point;
                     order_data->order_timer = Vector2Distance(base_boid->pos, point) / BOID_MIN_SPEED;
-                    order_data->point_order = true;
-                    order_data->direction_order = false;
+                    order_data->order_type = OT_POINT;
                     base_boid->kdtree_is_used = true;
                 }
             }
@@ -5232,11 +5247,11 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
                         deleted_boids_count++;
                         continue;
                     }
+
                     if (ctx.local_game) {
                         OrderBoidPart *order_data = &ctx.order_parts[boid->b.boid_idx];
                         if (ctx.clear_order) {
-                            order_data->direction_order = false;
-                            order_data->point_order = false;
+                            order_data->order_type = OT_NONE;
                             order_data->order_timer = 0;
                         } else {
                             if (ctx.change_selection_team) {
@@ -5246,7 +5261,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
                             if (ctx.change_boids_action) {
                                 if ((boid->b.action == ACT_STOP) && (ctx.action != ACT_STOP)) // Randomize boid's speed, if it stops
                                     boid->b.velocity = (Vector2){GetRandomValue(-10, 10)/10.0, GetRandomValue(-10, 10)/10.0};
-                                order_data->order_timer = GetRandomValue(20, 30)*60; // 20-30 seconds
+                                order_data->order_timer = GetRandomValue(20, 30)*TARGET_FPS; // 20-30 seconds
 
                                 boid->b.action = ctx.action;
                                 if (ctx.action == ACT_STOP) boid->v.sprite = SPRITE_NORMAL;
@@ -5257,18 +5272,16 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
                             if (ctx.change_boids_direction) {
                                 if (ctx.mode == MODE_DIRECTION) {
                                     order_data->order_vector = (Vector2LengthSqr(arrow_vector) >= 40*40)? arrow_vector_norm : (Vector2){ 0 };
-                                    order_data->direction_order = true;
-                                    order_data->point_order = false;
+                                    order_data->order_type = OT_DIRECTION;
                                 } else if (ctx.mode == MODE_POINT) {
                                     order_data->order_vector = ctx.mouse_position;
-                                    order_data->point_order = true;
-                                    order_data->direction_order = false;
+                                    order_data->order_type = OT_POINT;
                                 }
 
                                 if (ctx.mode == MODE_LINE)
-                                    order_data->point_order = true;
+                                    order_data->order_type = OT_POINT;
                                 else
-                                    order_data->order_timer = GetRandomValue(30, 45)*60; // 30-45 seconds
+                                    order_data->order_timer = GetRandomValue(30, 45)*TARGET_FPS; // 30-45 seconds
                             }
                         }
                     }
@@ -5381,73 +5394,128 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
         ctx.clear_order = false;
     }
 
+    pthread_mutex_lock(&boids_mtx);
+    
     // Update boids
     if (ctx.stage == STAGE_GAME) {
-        memset(ctx.boids_number, 0, sizeof(ctx.boids_number)); // Clear boids_number
+        memset(ctx.boids_number, 0, sizeof(ctx.boids_number)); // Clear boids_number array
 
-        pthread_mutex_lock(&boids_mtx);
+        // Count boids
+        for (BoidIndex i = 0; i < ctx.boids_count; i++) {
+            ClientBoid *boid = &ctx.boids[i];
+            if (boid->b.action != ACT_DELETE && boid->b.action != ACT_SURRENDER && boid->b.action != ACT_FALL)
+                ctx.boids_number[boid->b.team]++;
+        }
+
         if (ctx.game_paused) {
-            for (BoidIndex i = 0; i < ctx.boids_count; i++) {
-                ClientBoid *boid = &ctx.boids[i];
-                if (boid->b.action != ACT_DELETE && boid->b.action != ACT_SURRENDER && boid->b.action != ACT_FALL)
-                    ctx.boids_number[boid->b.team]++;
-            }
+            ticks = 0; // Reset ticks counter
+            prev_second = GetTime(); // Start ticks counting from the moment player take off the pause
         } else {
-            for (BoidIndex i = 0; i < ctx.boids_count; i++) {
-                ClientBoid *boid = &ctx.boids[i];
+            const double tick_time = 1.0 / TARGET_TPS;
 
-                if (boid->b.action == ACT_DELETE) continue;
+            double frame_time = GetFrameTime();
+            if (frame_time == 0.0)
+                frame_time = 1.0 / TARGET_FPS;
 
-                if (ctx.local_game) {
-                    OrderBoidPart *order_data = &ctx.order_parts[boid->b.boid_idx];
-                    if (order_data->order_timer > 0) {
-                        order_data->order_timer--;
+            // We try to use only 70% of the aviable time, leaving 30% as a reserve (for drawing and various errors)
+            double end_time = GetTime() + frame_time * 0.70; // The time when processing should end
 
-                        if (order_data->point_order && Vector2Distance(order_data->order_vector, boid->b.pos) < BOID_SIZE) {
-                            order_data->order_timer = 0;
-                            boid->b.action = ACT_STOP;
+            acc_time += frame_time;
+            
+            // Low TPS -> fast boids, hight TPS -> slow boids, 60 TPS - default boid speed
+            const float tps_boids_boost = (tps > 0 && tps < 2*TARGET_TPS) ? (60.0 / tps) : 1.0;
+
+            while (acc_time >= tick_time) {
+                bool stop = false;
+
+                // Processing starts from the last boid which was stopped at the last tick
+                for (BoidIndex i = next_update_boid; i < ctx.boids_count; i++) {
+                    ClientBoid *boid = &ctx.boids[i];
+
+                    if (boid->b.action == ACT_DELETE) continue;
+
+                    if (ctx.local_game) {
+                        OrderBoidPart *order_data = &ctx.order_parts[boid->b.boid_idx];
+                        if (order_data->order_timer > 0) {
+                            order_data->order_timer--;
+
+                            if (order_data->order_type == OT_POINT && Vector2Distance(order_data->order_vector, boid->b.pos) < BOID_SIZE) {
+                                order_data->order_timer = 0;
+                                boid->b.action = ACT_STOP;
+                            }
+
+                            // Change direction by order
+                            Vector2 direction = { 0 };
+                            if (order_data->order_type == OT_DIRECTION)
+                                direction = order_data->order_vector;
+                            else if (order_data->order_type == OT_POINT)
+                                direction = Vector2Normalize(Vector2Subtract(order_data->order_vector, boid->b.pos));
+                            boid->b.velocity = Vector2Add(boid->b.velocity, Vector2Scale(direction, BOID_ORDER_FACTOR));
+                        }
+                        update_base_boid(ctx.boids, &ctx.grid, i, sizeof(*ctx.boids), /*can_change_action=*/ order_data->order_timer == 0, /*can_fall=*/ true);
+                    } else {
+                        update_base_boid(ctx.boids, &ctx.grid, i, sizeof(*ctx.boids), /*can_change_action=*/ true, /*can_fall=*/ false);
+                    }
+
+                    update_boid_sprite(ctx.boids, i);
+
+                    if (boid->b.action != ACT_SURRENDER && boid->b.action != ACT_FALL) {
+                        if (boid->v.go_target) {
+                            Vector2 target_dir = Vector2Subtract(boid->v.target_pos, boid->b.pos);
+                            if (Vector2LengthSqr(target_dir) >= BOID_SIZE*BOID_SIZE) {
+                                target_dir = Vector2Normalize(target_dir);
+                                boid->b.velocity = Vector2Add(boid->b.velocity, Vector2Scale(target_dir, BOID_TARGET_FACTOR));
+                            } else {
+                                boid->v.go_target = false;
+                            }
                         }
 
-                        // Change direction by order
-                        Vector2 direction = { 0 };
-                        if (order_data->direction_order)
-                            direction = order_data->order_vector;
-                        else if (order_data->point_order)
-                            direction = Vector2Normalize(Vector2Subtract(order_data->order_vector, boid->b.pos));
-                        boid->b.velocity = Vector2Add(boid->b.velocity, Vector2Scale(direction, BOID_ORDER_FACTOR));
+                        boid_normal_speed(&boid->b);
+                        boid_bound(&boid->b, ctx.world_size.x, ctx.world_size.y);
+
+                        const float alpha = 0.97f;
+                        boid->v.direction.x = boid->v.direction.x*alpha + boid->b.velocity.x*(1.0f - alpha);
+                        boid->v.direction.y = boid->v.direction.y*alpha + boid->b.velocity.y*(1.0f - alpha);
+                    } else {
+                        boid->v.is_selected = false;
                     }
-                    update_base_boid(ctx.boids, &ctx.grid, i, sizeof(*ctx.boids), /*can_change_action=*/ order_data->order_timer == 0, /*can_fall=*/ true);
-                } else
-                    update_base_boid(ctx.boids, &ctx.grid, i, sizeof(*ctx.boids), /*can_change_action=*/ true, /*can_fall=*/ false);
-                update_boid_sprite(ctx.boids, i);
 
-                if (boid->b.action != ACT_SURRENDER && boid->b.action != ACT_FALL) {
-                    if (boid->v.go_target) {
-                        Vector2 target_dir = Vector2Subtract(boid->v.target_pos, boid->b.pos);
-                        if (Vector2LengthSqr(target_dir) >= BOID_SIZE*BOID_SIZE) {
-                            target_dir = Vector2Normalize(target_dir);
-                            boid->b.velocity = Vector2Add(boid->b.velocity, Vector2Scale(target_dir, BOID_TARGET_FACTOR));
-                        } else {
-                            boid->v.go_target = false;
-                        }
+                    boid->b.pos = Vector2Add(boid->b.pos, Vector2Scale(boid->b.velocity, boid->b.speed * tps_boids_boost));
+
+                    // Stop processing when the time is up
+                    if ((i % 256) == 0 && GetTime() >= end_time) {
+                        next_update_boid = i+1;
+                        stop = true;
+                        break;
                     }
-                
-                    boid_normal_speed(&boid->b);
-                    boid_bound(&boid->b, ctx.world_size.x, ctx.world_size.y);
-
-                    boid->v.direction.x = boid->v.direction.x*0.97f + boid->b.velocity.x*0.03f;
-                    boid->v.direction.y = boid->v.direction.y*0.97f + boid->b.velocity.y*0.03f;
-
-                    ctx.boids_number[boid->b.team]++;
-                } else {
-                    boid->v.is_selected = false;
                 }
 
-                boid->b.pos = Vector2Add(boid->b.pos, Vector2Scale(boid->b.velocity, boid->b.speed));
+                if (stop) break;
+                else {
+                    next_update_boid = 0;
+                    acc_time -= tick_time;
+                    ticks++;
+                }
+            }
+
+            // Limit acc
+            if (acc_time > MAX_ACC)
+                acc_time = MAX_ACC;
+
+            // Measure TPS once per second
+            if (GetTime() - prev_second >= 1.0) {
+                tps = ticks;
+                ticks = 0;
+                prev_second = GetTime();
             }
         }
-        pthread_mutex_unlock(&boids_mtx);
     }
+
+    // Update grid
+    clear_grid(&ctx.grid);
+    FILL_GRID(&ctx.grid, ctx.boids, ctx.boids_count);
+
+    pthread_mutex_unlock(&boids_mtx);
 
     if (ctx.select_mode) {
         if (change_boids_direction && ctx.autoselect_mode)
@@ -5460,12 +5528,6 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
         }
     }
     
-    // Update grid
-    pthread_mutex_lock(&boids_mtx);
-    clear_grid(&ctx.grid);
-    FILL_GRID(&ctx.grid, ctx.boids, ctx.boids_count);
-    pthread_mutex_unlock(&boids_mtx);
-
     // BEGIN DRAWING -----------------------------------------------------------------------------
 
     BeginMode2D(ctx.camera);
@@ -5526,6 +5588,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
         ClientBoid *boid = &ctx.boids[i];
         if ((boid->v.sprite != SPRITE_FALL) && (boid->b.action != ACT_DELETE)) {
             draw_boid(boid, boids_textures[boid->b.team]);
+            // DrawLineEx(boid->b.pos, boid->v.target_pos, 4, BLACK);
             // if (show_health) {
             //     const char *text = TextFormat("%d %d", boid->b.health, boid->b.xp);
             //     DrawText(text, boid->b.pos.x - MeasureText(text, 20)/2.0f, boid->b.pos.y - 50, ctx.text_size, BLACK);
@@ -5616,8 +5679,17 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
 
     const int y = ctx.show_gui ? (button_margin + button_size + 20 + BUTTON_MARGIN) : (text_margin);
     const int x = ctx.screen_width - text_margin;
+
+    int label_line = 0;
     
-    draw_fps(x - MeasureText(TextFormat("%d FPS", GetFPS()), ctx.font_size), y + ctx.line_height * 0);
+    // Draw FPS
+    draw_fps(x - MeasureText(TextFormat("%d FPS", GetFPS()), ctx.font_size), y + ctx.line_height * (label_line++));
+
+    // Draw TPS
+    if (ctx.stage == STAGE_GAME) {
+        const char *tps_text = TextFormat("%d TPS", tps);
+        DrawText(tps_text, x - MeasureText(tps_text, ctx.font_size), y + ctx.line_height * (label_line++), ctx.font_size, BLACK);
+    }
  
     // Draw "Mode" label
     const char *mode_text = NULL;
@@ -5632,7 +5704,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
         case MODE_LINE: mode_text = "Mode: Line"; break;
         default: break;
     }
-    DrawText(mode_text, x - MeasureText(mode_text, ctx.font_size), y + ctx.line_height * 1, ctx.font_size, BLACK);
+    DrawText(mode_text, x - MeasureText(mode_text, ctx.font_size), y + ctx.line_height * (label_line++), ctx.font_size, BLACK);
     
     // Draw server TPS
     if (ctx.stage == STAGE_GAME && !ctx.local_game) {
@@ -5649,12 +5721,17 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
             STYLE_START(DEFAULT, TEXT_SIZE, ctx.font_size);
                 const int width = (ctx.tps_display_type == TPS_HIDE) ? 35 : 180;
                 GuiSetState(STATE_NORMAL);
-                if (GuiLabelButton((Rectangle){ctx.screen_width - text_margin - width, y + ctx.line_height * 2, width, 27}, text)) GUI_EVENT(IE_CHANGE_TPS_DISPLAY);
+                if (GuiLabelButton((Rectangle){ctx.screen_width - text_margin - width, y + ctx.line_height * (label_line++), width, 27}, text)) GUI_EVENT(IE_CHANGE_TPS_DISPLAY);
             STYLE_END();
             GuiSetStyle(DEFAULT, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT);
         } else {
-            DrawText(text, ctx.screen_width - text_margin - MeasureText(text, ctx.font_size), y + ctx.line_height * 2, ctx.font_size, BLACK);
+            DrawText(text, ctx.screen_width - text_margin - MeasureText(text, ctx.font_size), y + ctx.line_height * (label_line++), ctx.font_size, BLACK);
         }
+    }
+
+    if (ctx.game_paused) {
+        const char *label_text = "Paused";
+        DrawText(label_text, ctx.screen_width - text_margin - MeasureText(label_text, ctx.font_size), y + ctx.line_height * (label_line++), ctx.font_size, BLACK);
     }
 
     Color log_colors[] = {
@@ -6037,7 +6114,7 @@ GameMenu game_loop(Texture2D texture, Texture2D boids_textures[], bool reset) {
 
         if (win_message && winner_id == ctx.player_id) {
             static int confetti_timer = 0;
-            if (confetti_timer < 60*60) {
+            if (confetti_timer < TARGET_FPS*60) { // 60 seconds
                 confetti_timer++;
                 draw_confetti(reset);
             }

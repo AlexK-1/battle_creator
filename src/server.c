@@ -485,16 +485,16 @@ void *room_thread_fn(void *args) {
             if (boid->o.order_timer > 0) {
                 boid->o.order_timer--;
 
-                if (boid->o.point_order && Vector2Distance(boid->o.order_vector, boid->b.pos) < BOID_SIZE) {
+                if (boid->o.order_type == OT_POINT && Vector2Distance(boid->o.order_vector, boid->b.pos) < BOID_SIZE) {
                     boid->o.order_timer = 0;
                     boid->b.action = ACT_STOP;
                 }
 
                 // Change direction by order
                 Vector2 direction = { 0 };
-                if (boid->o.direction_order)
+                if (boid->o.order_type == OT_DIRECTION)
                     direction = boid->o.order_vector;
-                else if (boid->o.point_order)
+                else if (boid->o.order_type == OT_POINT)
                     direction = Vector2Normalize(Vector2Subtract(boid->o.order_vector, boid->b.pos));
                 boid->b.velocity = Vector2Add(boid->b.velocity, Vector2Scale(direction, BOID_ORDER_FACTOR));
             }
@@ -1252,8 +1252,7 @@ void process_data(Player *p) {
                 if (boid->b.team != p->team)
                     continue;
 
-                boid->o.direction_order = false;
-                boid->o.point_order = false;                
+                boid->o.order_type = OT_NONE;
             }
             room->sync_boids = true;
             pthread_mutex_unlock(&room->boids_mtx);
@@ -1307,8 +1306,7 @@ void process_data(Player *p) {
                     continue;
                 
                 boid->o.order_vector = direction;
-                boid->o.direction_order = true;
-                boid->o.point_order = false;
+                boid->o.order_type = OT_DIRECTION;
                 boid->o.order_timer = random_value(30, 45)*tps; // 30-45 seconds
             }
             room->sync_boids = true;
@@ -1335,8 +1333,7 @@ void process_data(Player *p) {
                     continue;
                 
                 boid->o.order_vector = point;
-                boid->o.direction_order = false;
-                boid->o.point_order = true;
+                boid->o.order_type = OT_POINT;
                 boid->o.order_timer = random_value(30, 45)*tps; // 30-45 seconds
             }
             room->sync_boids = true;
@@ -1413,8 +1410,7 @@ void process_data(Player *p) {
                     
                     nearest_boid->o.order_vector = point;
                     nearest_boid->o.order_timer = Vector2Distance(nearest_boid->b.pos, point) / BOID_MIN_SPEED / (60.0/tps);
-                    nearest_boid->o.point_order = true;
-                    nearest_boid->o.direction_order = false;
+                    nearest_boid->o.order_type = OT_POINT;
                     nearest_boid->b.kdtree_is_used = true;
                     
                     path_len += interval;
@@ -1432,8 +1428,7 @@ void process_data(Player *p) {
                         
                         boid->o.order_vector = point;
                         boid->o.order_timer = Vector2Distance(boid->b.pos, point) / BOID_MIN_SPEED / (60.0/tps);
-                        boid->o.point_order = true;
-                        boid->o.direction_order = false;
+                        boid->o.order_type = OT_POINT;
                         boid->b.kdtree_is_used = true;
                     }
                 }
