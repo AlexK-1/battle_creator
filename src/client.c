@@ -1707,12 +1707,14 @@ typedef struct {
     KeyboardKey kb1, kb2;
     KeyboardInputType kb_type;
     bool kb_on_input; // get an event when entering an input string
-    uint8_t kb_mod; // or'ed keyboard button modifier keys
+    unsigned char kb_mod; // or'ed keyboard button modifier keys (InputModifier)
+    bool kb_mod_any; // get an event with any modifier keys
     // Mouse
     MouseButton mb;
     bool use_mb;
     MouseInputType mb_type;
-    uint8_t mb_mod; // or'ed mouse modifier keys
+    unsigned char mb_mod; // or'ed mouse modifier keys (InputModifier)
+    bool mb_mod_any; // get an event with any modifier keys
     float mwf; // mouse wheel factor
     // Game state
     RoomStage gstage1, gstage2; // game stage
@@ -1763,9 +1765,9 @@ InputBinding bindings[] = {
     [IE_BORDER_MOVE]            = {.mb = MOUSE_BUTTON_LEFT, .use_mb = true, .mb_type = MTYPE_DOWN, .goloc = true},
     [IE_BORDER_MOVE_START]      = {.mb = MOUSE_BUTTON_LEFT, .use_mb = true, .mb_type = MTYPE_PRESS, .goloc = true},
     [IE_BORDER_MOVE_END]        = {.mb = MOUSE_BUTTON_LEFT, .use_mb = true, .mb_type = MTYPE_RELEASE, .goloc = true},
-    [IE_ACTION]                 = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_DOWN},
-    [IE_ACTION_START]           = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_PRESS},
-    [IE_ACTION_END]             = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_RELEASE},
+    [IE_ACTION]                 = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_DOWN, .mb_mod_any = true},
+    [IE_ACTION_START]           = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_PRESS, .mb_mod_any = true},
+    [IE_ACTION_END]             = {.mb = MOUSE_BUTTON_RIGHT, .use_mb = true, .mb_type = MTYPE_RELEASE, .mb_mod_any = true},
 };
 
 #define CLEAR_EVENTS() ctx.events = 0
@@ -1829,10 +1831,10 @@ void handle_input() {
             (b.gmode == MODE_NULL || b.gmode == ctx.mode || (b.gloc && ctx.local_game)) &&
             (!b.gomul || !ctx.local_game) &&
             (!b.goloc || ctx.local_game) &&
-            (!ctx.typing_keyboard_input) &&
-            ((b.kb1 != KEY_NULL && (key_fn(b.kb1) || (b.kb_type == KTYPE_REPEAT && IsKeyPressedRepeat(b.kb1))) && CHECK_MOD(b.kb_mod)) ||
-             (b.kb2 != KEY_NULL && (key_fn(b.kb2) || (b.kb_type == KTYPE_REPEAT && IsKeyPressedRepeat(b.kb2))) && CHECK_MOD(b.kb_mod)) ||
-             (((b.use_mb && (mouse_button_fn(b.mb))) || b.mwf*ctx.mouse_wheel > 0) && CHECK_MOD(b.mb_mod)) ||
+            (!ctx.typing_keyboard_input || b.kb_on_input || (ctx.modifiers & (IMOD_CTRL | IMOD_ALT))) &&
+            ((b.kb1 != KEY_NULL && (key_fn(b.kb1) || (b.kb_type == KTYPE_REPEAT && IsKeyPressedRepeat(b.kb1))) && (CHECK_MOD(b.kb_mod) || b.kb_mod_any)) ||
+             (b.kb2 != KEY_NULL && (key_fn(b.kb2) || (b.kb_type == KTYPE_REPEAT && IsKeyPressedRepeat(b.kb2))) && (CHECK_MOD(b.kb_mod) || b.kb_mod_any)) ||
+             (((b.use_mb && (mouse_button_fn(b.mb))) || b.mwf*ctx.mouse_wheel > 0) && (CHECK_MOD(b.mb_mod) || b.mb_mod_any)) ||
              GET_GUI_EVENT(event))) {
             SET_EVENT(event);
 
